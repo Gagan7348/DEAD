@@ -63,10 +63,16 @@ enum class NavMode {
  * Map matching mode — which reference graph is being used for corrections.
  */
 enum class MapMode {
-    /** Using pre-downloaded OpenStreetMap road network graph. */
+    /** No map matching active. Default idle state. */
+    NONE,
+
+    /** Using pre-downloaded OpenStreetMap road network graph (Continuity Mode). */
+    OSM,
+
+    /** Continuity mode active but no OSM graph loaded. */
     CONTINUITY,
 
-    /** Using self-recorded trail graph (no external map data). */
+    /** Using self-recorded trail graph — Trailblazer Mode (no external map data). */
     TRAILBLAZE
 }
 
@@ -94,10 +100,18 @@ data class EKFState(
  * - Current navigation mode (GNSS status)
  * - Confidence level (derived from EKF covariance)
  * - Active map mode (Continuity vs Trailblaze)
+ * - Heading, distance, and navigation guidance for UI display
  */
 data class NavOutput(
     val positionEnu: Vec3,           // meters, ENU, relative to session origin
     val mode: NavMode,                // GNSS_GOOD | DEAD_RECKONING | REACQUIRED
     val confidence: Float,             // 0.0 (no confidence) to 1.0 (full confidence)
-    val activeMapMode: MapMode         // CONTINUITY | TRAILBLAZE
+    val activeMapMode: MapMode,        // NONE | OSM | CONTINUITY | TRAILBLAZE
+    val headingDeg: Double = 0.0,      // degrees, 0 = North, clockwise
+    val distanceTraveledM: Double = 0.0, // cumulative distance traveled in meters
+    val trailblazeState: String = "IDLE", // IDLE | RECORDING | RETRACING
+    val trailNodeCount: Int = 0,       // number of trail nodes recorded so far
+    val navBearingDeg: Double? = null,  // bearing to next waypoint during retrace (degrees)
+    val navDistanceM: Double? = null,   // distance to next waypoint during retrace (meters)
+    val navDirectionText: String? = null // human-readable nav guidance e.g. "HEAD NE, 25m"
 )

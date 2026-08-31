@@ -13,6 +13,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -30,7 +32,10 @@ import androidx.core.content.ContextCompat
 import ps168.app.sensors.SensorManagerWrapper
 import ps168.engine.contracts.NavOutput
 import ps168.engine.contracts.Vec3
+import ps168.engine.contracts.MapMode
 import ps168.engine.outage.GnssState
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 // Stitch Color Palette
 val PitchBlack = Color(0xFF131313)
@@ -38,6 +43,10 @@ val DarkGrey = Color(0xFF1C1B1B)
 val SafetyOrange = Color(0xFFFF8C00)
 val IndustrialTeal = Color(0xFF2D5A5A)
 val WarningRed = Color(0xFFD32F2F)
+val TrailblazerPurple = Color(0xFF9C27B0)
+val ElevationLow = Color(0xFF4CAF50)     // Green — low elevation
+val ElevationMid = Color(0xFFFFEB3B)     // Yellow — mid elevation
+val ElevationHigh = Color(0xFFFF5722)    // Red — high elevation
 
 class MainActivity : ComponentActivity() {
 
@@ -63,11 +72,23 @@ class MainActivity : ComponentActivity() {
             val output = engineManager.processSample(sample)
             navOutputState.value = output
             
-            // Track 3D position history (limit to 100 points to prevent memory issues)
+            // Track 3D position history with minimum 1m distance filter
+            // and increased cap to 500 for better trail visualization
             output?.let {
-                if (pathHistory.isEmpty() || pathHistory.last() != it.positionEnu) {
+                val shouldAdd = if (pathHistory.isEmpty()) {
+                    true
+                } else {
+                    val last = pathHistory.last()
+                    val dx = it.positionEnu.x - last.x
+                    val dy = it.positionEnu.y - last.y
+                    val dz = it.positionEnu.z - last.z
+                    val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                    dist >= 1.0 // Only add if moved at least 1 meter
+                }
+
+                if (shouldAdd) {
                     pathHistory.add(it.positionEnu)
-                    if (pathHistory.size > 100) {
+                    if (pathHistory.size > 500) {
                         pathHistory.removeAt(0)
                     }
                 }
@@ -166,9 +187,50 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // --- 2. Alert Banner (GNSS Denied) ---
+        // --- 2. MODE INDICATOR BANNER ---
+        val trailState = navOutput?.trailblazeState ?: "IDLE"
+        val isTrailblazeActive = trailState == "RECORDING" || trailState == "RETRACING"
+        val modeColor = if (isTrailblazeActive) TrailblazerPurple else IndustrialTeal
+        val modeName = if (isTrailblazeActive) "TRAILBLAZER MODE" else "CONTINUITY MODE"
+        val modeSubText = when (trailState) {
+            "RECORDING" -> "▶ RECORDING (${navOutput?.trailNodeCount ?: 0} nodes)"
+            "RETRACING" -> "◀ RETRACING"
+            else -> "STANDBY"
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(2.dp, modeColor)
+                .background(modeColor.copy(alpha = 0.15f))
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = modeName,
+                    color = modeColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = modeSubText,
+                    color = modeColor.copy(alpha = 0.8f),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // --- 3. Alert Banner (GNSS Denied) ---
         if (isOutage) {
             Box(
                 modifier = Modifier
@@ -187,10 +249,41 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                     textAlign = TextAlign.Center
                 )
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // --- 3. 3D Path Tracker Canvas ---
+        // --- 4. Navigation Guidance Panel (Retrace mode only) ---
+        val navText = navOutput?.navDirectionText
+        if (navText != null && trailState == "RETRACING") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(2.dp, SafetyOrange)
+                    .background(SafetyOrange.copy(alpha = 0.15f))
+                    .padding(10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "NAV GUIDANCE",
+                        color = SafetyOrange.copy(alpha = 0.7f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp
+                    )
+                    Text(
+                        text = navText,
+                        color = SafetyOrange,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        // --- 5. 3D Path Tracker Canvas with Elevation Color Encoding ---
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -218,7 +311,7 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                 }
             }
 
-            if (pathHistory.isNotEmpty()) {
+            if (pathHistory.size >= 2) {
                 Canvas(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                     val width = size.width
                     val height = size.height
@@ -228,9 +321,12 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                     val maxX = pathHistory.maxOf { it.x }
                     val minY = pathHistory.minOf { it.y }
                     val maxY = pathHistory.maxOf { it.y }
+                    val minZ = pathHistory.minOf { it.z }
+                    val maxZ = pathHistory.maxOf { it.z }
 
                     val rangeX = (maxX - minX).coerceAtLeast(10.0)
                     val rangeY = (maxY - minY).coerceAtLeast(10.0)
+                    val rangeZ = (maxZ - minZ).coerceAtLeast(0.1) // For elevation color mapping
 
                     val scaleX = (width / rangeX).toFloat() * 0.8f
                     val scaleY = (height / rangeY).toFloat() * 0.8f
@@ -242,31 +338,34 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                     val avgX = pathHistory.map { it.x }.average().toFloat()
                     val avgY = pathHistory.map { it.y }.average().toFloat()
 
-                    // Build path
-                    val strokePath = Path()
-                    pathHistory.forEachIndexed { index, point ->
-                        val px = centerX + (point.x.toFloat() - avgX) * scale
-                        val py = centerY - (point.y.toFloat() - avgY) * scale // Y goes down in Canvas
+                    // Draw segments with elevation-encoded colors
+                    for (i in 1 until pathHistory.size) {
+                        val prevPoint = pathHistory[i - 1]
+                        val currPoint = pathHistory[i]
 
-                        if (index == 0) {
-                            strokePath.moveTo(px, py)
-                        } else {
-                            strokePath.lineTo(px, py)
-                        }
+                        val px1 = centerX + (prevPoint.x.toFloat() - avgX) * scale
+                        val py1 = centerY - (prevPoint.y.toFloat() - avgY) * scale
+                        val px2 = centerX + (currPoint.x.toFloat() - avgX) * scale
+                        val py2 = centerY - (currPoint.y.toFloat() - avgY) * scale
+
+                        // Map elevation (Z) to color: green (low) → yellow (mid) → red (high)
+                        val elevFraction = ((currPoint.z - minZ) / rangeZ).toFloat().coerceIn(0f, 1f)
+                        val segmentColor = lerpElevationColor(elevFraction)
+
+                        drawLine(
+                            color = segmentColor,
+                            start = Offset(px1, py1),
+                            end = Offset(px2, py2),
+                            strokeWidth = 3.dp.toPx()
+                        )
                     }
 
-                    // Draw the 3D trail
-                    drawPath(
-                        path = strokePath,
-                        color = SafetyOrange,
-                        style = Stroke(width = 3.dp.toPx())
-                    )
-
-                    // Draw start and end markers
+                    // Draw start marker (green circle)
                     val startPx = centerX + (pathHistory.first().x.toFloat() - avgX) * scale
                     val startPy = centerY - (pathHistory.first().y.toFloat() - avgY) * scale
                     drawCircle(Color.Green, radius = 6.dp.toPx(), center = Offset(startPx, startPy))
 
+                    // Draw current position marker (orange + white dot)
                     val currentPx = centerX + (pathHistory.last().x.toFloat() - avgX) * scale
                     val currentPy = centerY - (pathHistory.last().y.toFloat() - avgY) * scale
                     drawCircle(SafetyOrange, radius = 8.dp.toPx(), center = Offset(currentPx, currentPy))
@@ -282,7 +381,7 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                 )
             }
             
-            // Canvas HUD label
+            // Canvas HUD labels
             Text(
                 text = "REALTIME 3D TELEMETRY MAP",
                 color = IndustrialTeal.copy(alpha = 0.7f),
@@ -292,11 +391,35 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                     .align(Alignment.BottomStart)
                     .padding(8.dp)
             )
+
+            // Elevation legend
+            if (pathHistory.size >= 2) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Z:",
+                        color = IndustrialTeal.copy(alpha = 0.7f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 8.sp
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Box(modifier = Modifier.size(6.dp).background(ElevationLow))
+                    Text("Lo ", color = ElevationLow, fontSize = 7.sp, fontFamily = FontFamily.Monospace)
+                    Box(modifier = Modifier.size(6.dp).background(ElevationMid))
+                    Text("Mid ", color = ElevationMid, fontSize = 7.sp, fontFamily = FontFamily.Monospace)
+                    Box(modifier = Modifier.size(6.dp).background(ElevationHigh))
+                    Text("Hi", color = ElevationHigh, fontSize = 7.sp, fontFamily = FontFamily.Monospace)
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // --- 4. Telemetry Data Grid ---
+        // --- 6. Telemetry Data Grid ---
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -308,13 +431,16 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                 columns = GridCells.Fixed(2),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.height(130.dp)
+                modifier = Modifier.height(200.dp)
             ) {
                 item {
                     TelemetryChip("GNSS STATUS", navOutput?.mode?.name ?: "OFFLINE", if (isOutage) WarningRed else IndustrialTeal)
                 }
                 item {
-                    TelemetryChip("EST SPEED", if (navOutput != null) "%.2f m/s".format(engineManager.getEKFState().velocityBody.x) else "--", SafetyOrange)
+                    TelemetryChip("HEADING", if (navOutput != null) "%.0f° %s".format(
+                        navOutput.headingDeg,
+                        headingToCompass(navOutput.headingDeg)
+                    ) else "--", SafetyOrange)
                 }
                 item {
                     TelemetryChip("COORDS (E, N)", if (navOutput != null) "%.1f, %.1f".format(navOutput.positionEnu.x, navOutput.positionEnu.y) else "--", SafetyOrange)
@@ -323,17 +449,35 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
                     TelemetryChip("ELEVATION (Z)", if (navOutput != null) "%.2f m".format(navOutput.positionEnu.z) else "--", SafetyOrange)
                 }
                 item {
+                    TelemetryChip("EST SPEED", if (navOutput != null) "%.2f m/s".format(engineManager.getEKFState().velocityBody.x) else "--", SafetyOrange)
+                }
+                item {
+                    TelemetryChip("DISTANCE", if (navOutput != null) "%.1f m".format(navOutput.distanceTraveledM) else "--", SafetyOrange)
+                }
+                item {
                     TelemetryChip("CONFIDENCE", if (navOutput != null) "%.1f%%".format(navOutput.confidence * 100) else "--", IndustrialTeal)
                 }
                 item {
-                    TelemetryChip("MAP MATCHING", navOutput?.activeMapMode?.name ?: "OFFLINE", IndustrialTeal)
+                    val mapModeText = when (navOutput?.activeMapMode) {
+                        MapMode.OSM -> "OSM"
+                        MapMode.CONTINUITY -> "CONTINUITY"
+                        MapMode.TRAILBLAZE -> "TRAILBLAZE"
+                        MapMode.NONE -> "NONE"
+                        null -> "OFFLINE"
+                    }
+                    val mapModeColor = when (navOutput?.activeMapMode) {
+                        MapMode.TRAILBLAZE -> TrailblazerPurple
+                        MapMode.OSM -> Color(0xFF2196F3)
+                        else -> IndustrialTeal
+                    }
+                    TelemetryChip("MAP MODE", mapModeText, mapModeColor)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // --- 5. Tactical Control Panel ---
+        // --- 7. Tactical Control Panel ---
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -344,6 +488,7 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
             TacticalButton(
                 text = if (isRecording) "STOP RECORD" else "RECORD TRAIL",
                 isActive = isRecording,
+                activeColor = TrailblazerPurple,
                 modifier = Modifier.weight(1f)
             ) {
                 isRecording = !isRecording
@@ -357,6 +502,7 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
             TacticalButton(
                 text = if (isRetracing) "STOP RETRACE" else "RETRACE TRAIL",
                 isActive = isRetracing,
+                activeColor = SafetyOrange,
                 modifier = Modifier.weight(1f)
             ) {
                 isRetracing = !isRetracing
@@ -370,17 +516,69 @@ fun TacticalDashboard(navOutput: NavOutput?, pathHistory: List<Vec3>, engineMana
     }
 }
 
+/**
+ * Interpolate elevation fraction to a color: Green → Yellow → Red.
+ */
+fun lerpElevationColor(fraction: Float): Color {
+    return when {
+        fraction < 0.5f -> {
+            // Green to Yellow
+            val t = fraction * 2f
+            Color(
+                red = ElevationLow.red + t * (ElevationMid.red - ElevationLow.red),
+                green = ElevationLow.green + t * (ElevationMid.green - ElevationLow.green),
+                blue = ElevationLow.blue + t * (ElevationMid.blue - ElevationLow.blue),
+                alpha = 1f
+            )
+        }
+        else -> {
+            // Yellow to Red
+            val t = (fraction - 0.5f) * 2f
+            Color(
+                red = ElevationMid.red + t * (ElevationHigh.red - ElevationMid.red),
+                green = ElevationMid.green + t * (ElevationHigh.green - ElevationMid.green),
+                blue = ElevationMid.blue + t * (ElevationHigh.blue - ElevationMid.blue),
+                alpha = 1f
+            )
+        }
+    }
+}
+
+/**
+ * Convert heading degrees to compass direction for display.
+ */
+fun headingToCompass(deg: Double): String {
+    val normalized = ((deg % 360.0) + 360.0) % 360.0
+    return when {
+        normalized < 22.5 -> "N"
+        normalized < 67.5 -> "NE"
+        normalized < 112.5 -> "E"
+        normalized < 157.5 -> "SE"
+        normalized < 202.5 -> "S"
+        normalized < 247.5 -> "SW"
+        normalized < 292.5 -> "W"
+        normalized < 337.5 -> "NW"
+        else -> "N"
+    }
+}
+
 @Composable
-fun TacticalButton(text: String, isActive: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun TacticalButton(
+    text: String,
+    isActive: Boolean,
+    activeColor: Color = SafetyOrange,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (isActive) SafetyOrange else PitchBlack,
-            contentColor = if (isActive) PitchBlack else SafetyOrange
+            containerColor = if (isActive) activeColor else PitchBlack,
+            contentColor = if (isActive) PitchBlack else activeColor
         ),
         shape = androidx.compose.ui.graphics.RectangleShape,
         modifier = modifier
-            .border(2.dp, if (isActive) SafetyOrange else IndustrialTeal)
+            .border(2.dp, if (isActive) activeColor else IndustrialTeal)
             .height(48.dp)
     ) {
         Text(
@@ -417,4 +615,3 @@ fun TelemetryChip(label: String, value: String, color: Color) {
         )
     }
 }
-

@@ -13,6 +13,9 @@ import ps168.engine.outage.GnssStateMachine
 import ps168.engine.outage.GnssState
 import ps168.engine.trailblaze.Trailblazer
 import ps168.engine.trailblaze.TrailblazeState
+import kotlin.math.PI
+import kotlin.math.sqrt
+import kotlin.math.atan2
 
 class EngineManager {
 
@@ -26,6 +29,13 @@ class EngineManager {
     private var isFirst = true
     private var originLat: Double? = null
     private var originLon: Double? = null
+
+    // Cumulative distance tracking
+    private var cumulativeDistance: Double = 0.0
+    private var lastPositionForDistance: Vec3? = null
+
+    // Last match result cache for smooth retrace
+    private var lastMatchResult: ps168.engine.mapmatch.HmmMapMatcher.MatchResult? = null
 
     fun processSample(sample: RawSensorSample): NavOutput {
         val rawAccel = sample.accel
@@ -80,32 +90,91 @@ class EngineManager {
 
         val state = ekf.getState()
 
-        // 7. Trailblaze Matching (Rung 5)
+        // 8. Trailblaze Matching
         val matchResult = trailblazer.update(
             sample.timestampNanos / 1_000_000_000.0,
             state.positionEnu.x,
             state.positionEnu.y
         )
 
-        // 8. Final Output Formatting
-        val finalPos = matchResult?.let { Vec3(it.snappedEast, it.snappedNorth, state.positionEnu.z) }
-            ?: state.positionEnu
+        // Cache match result for smooth retrace
+        if (matchResult != null) {
+            lastMatchResult = matchResult
+        }
 
-        // Calculate confidence from EKF covariance trace (x and y uncertainty)
+        // 9. Final Position: use match result if retracing, otherwise raw EKF
+        val finalPos = if (trailblazer.state == TrailblazeState.RETRACING) {
+            // During retrace, use the match result (or cached) for smooth snapping
+            val mr = matchResult ?: lastMatchResult
+            if (mr != null) {
+                Vec3(mr.snappedEast, mr.snappedNorth, state.positionEnu.z)
+            } else {
+                state.positionEnu
+            }
+        } else {
+            state.positionEnu
+        }
+
+        // 10. Cumulative Distance Tracking
+        lastPositionForDistance?.let { lastPos ->
+            val dx = finalPos.x - lastPos.x
+            val dy = finalPos.y - lastPos.y
+            val dz = finalPos.z - lastPos.z
+            val stepDist = sqrt(dx * dx + dy * dy + dz * dz)
+            // Only accumulate if moved more than 0.1m to filter noise
+            if (stepDist > 0.1) {
+                cumulativeDistance += stepDist
+                lastPositionForDistance = finalPos
+            }
+        } ?: run {
+            lastPositionForDistance = finalPos
+        }
+
+        // 11. Calculate confidence from EKF covariance trace (x and y uncertainty)
         val posUncertainty = state.covariance[0, 0] + state.covariance[1, 1]
         val confidence = (1.0 / (1.0 + posUncertainty)).toFloat().coerceIn(0.0f, 1.0f)
 
-        val activeMapMode = if (trailblazer.state == TrailblazeState.RETRACING) {
-            MapMode.TRAILBLAZE
-        } else {
-            MapMode.CONTINUITY
+        // 12. Heading in degrees (0 = North, clockwise)
+        var headingDeg = state.headingRad * (180.0 / PI)
+        // Normalize to [0, 360)
+        headingDeg = ((headingDeg % 360.0) + 360.0) % 360.0
+
+        // 13. Determine Active Map Mode
+        val activeMapMode = when (trailblazer.state) {
+            TrailblazeState.RECORDING -> MapMode.TRAILBLAZE
+            TrailblazeState.RETRACING -> MapMode.TRAILBLAZE
+            TrailblazeState.IDLE -> MapMode.CONTINUITY // Default continuity mode when idle
+        }
+
+        // 14. Navigation Guidance (retrace mode only)
+        var navBearing: Double? = null
+        var navDistance: Double? = null
+        var navText: String? = null
+
+        if (trailblazer.state == TrailblazeState.RETRACING) {
+            val wp = trailblazer.getNextWaypoint(finalPos.x, finalPos.y)
+            if (wp != null) {
+                navDistance = wp.third
+                navBearing = trailblazer.getBearingToNextWaypoint(finalPos.x, finalPos.y)
+                if (navBearing != null && navDistance != null) {
+                    val dirText = bearingToCompass(navBearing)
+                    navText = "HEAD $dirText, ${navDistance.toInt()}m"
+                }
+            }
         }
 
         return NavOutput(
             positionEnu = finalPos,
             mode = ps168.engine.contracts.NavMode.valueOf(currentState.name),
             confidence = confidence,
-            activeMapMode = activeMapMode
+            activeMapMode = activeMapMode,
+            headingDeg = headingDeg,
+            distanceTraveledM = cumulativeDistance,
+            trailblazeState = trailblazer.state.name,
+            trailNodeCount = trailblazer.getRecordedNodeCount(),
+            navBearingDeg = navBearing,
+            navDistanceM = navDistance,
+            navDirectionText = navText
         )
     }
 
@@ -113,17 +182,54 @@ class EngineManager {
      * Toggles Trailblazer Recording Mode.
      */
     fun setTrailblazeRecording(enabled: Boolean) {
-        if (enabled) trailblazer.startRecording() else trailblazer.stop()
+        if (enabled) {
+            lastMatchResult = null
+            trailblazer.startRecording()
+        } else {
+            trailblazer.stop()
+        }
     }
 
     /**
      * Toggles Trailblazer Retracing Mode.
      */
     fun setTrailblazeRetracing(enabled: Boolean) {
-        if (enabled) trailblazer.startRetracing() else trailblazer.stop()
+        if (enabled) {
+            lastMatchResult = null
+            trailblazer.startRetracing()
+        } else {
+            trailblazer.stop()
+        }
     }
 
     fun getEKFState(): ps168.engine.contracts.EKFState {
         return ekf.getState()
     }
+
+    fun getTrailblazeState(): TrailblazeState {
+        return trailblazer.state
+    }
+
+    fun getRecordedNodeCount(): Int {
+        return trailblazer.getRecordedNodeCount()
+    }
+
+    /**
+     * Converts a compass bearing (0-360 degrees) to a human-readable direction.
+     */
+    private fun bearingToCompass(bearing: Double): String {
+        val normalized = ((bearing % 360.0) + 360.0) % 360.0
+        return when {
+            normalized < 22.5 -> "N"
+            normalized < 67.5 -> "NE"
+            normalized < 112.5 -> "E"
+            normalized < 157.5 -> "SE"
+            normalized < 202.5 -> "S"
+            normalized < 247.5 -> "SW"
+            normalized < 292.5 -> "W"
+            normalized < 337.5 -> "NW"
+            else -> "N"
+        }
+    }
 }
+

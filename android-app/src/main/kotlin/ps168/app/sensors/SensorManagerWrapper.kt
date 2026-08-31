@@ -8,6 +8,7 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.SystemClock
 import ps168.engine.contracts.GnssFix
 import ps168.engine.contracts.RawSensorSample
 import ps168.engine.contracts.Vec3
@@ -22,6 +23,10 @@ class SensorManagerWrapper(context: Context, private val onSample: (RawSensorSam
     private var latestMag: Vec3? = null
     private var latestBaro: Float? = null
     private var latestGnss: GnssFix? = null
+    private var gnssReceivedTimeNanos: Long = 0L
+
+    // GNSS staleness timeout: 2 seconds in nanoseconds
+    private val GNSS_STALENESS_TIMEOUT_NS = 2_000_000_000L
 
     fun start() {
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -65,15 +70,29 @@ class SensorManagerWrapper(context: Context, private val onSample: (RawSensorSam
         }
 
         if (shouldEmit && latestAccel != null && latestGyro != null) {
+            // Check GNSS staleness: discard fix if it's older than 2 seconds
+            val currentTimeNanos = SystemClock.elapsedRealtimeNanos()
+            val gnssForThisSample = if (latestGnss != null &&
+                (currentTimeNanos - gnssReceivedTimeNanos) < GNSS_STALENESS_TIMEOUT_NS) {
+                latestGnss
+            } else {
+                null
+            }
+
             val sample = RawSensorSample(
                 timestampNanos = event.timestamp,
                 accel = latestAccel!!,
                 gyro = latestGyro!!,
                 mag = latestMag,
                 baroPressureHpa = latestBaro,
-                gnss = latestGnss
+                gnss = gnssForThisSample
             )
             onSample(sample)
+
+            // Consume and clear the GNSS fix after use.
+            // This ensures the engine sees "no GNSS this tick" when no new fix arrives,
+            // allowing the GNSS state machine to correctly transition to DEAD_RECKONING.
+            latestGnss = null
         }
     }
 
@@ -89,5 +108,7 @@ class SensorManagerWrapper(context: Context, private val onSample: (RawSensorSam
             bearingDeg = if (location.hasBearing()) location.bearing else null,
             timestampNanos = location.elapsedRealtimeNanos
         )
+        gnssReceivedTimeNanos = SystemClock.elapsedRealtimeNanos()
     }
 }
+
