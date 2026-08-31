@@ -1,0 +1,2 @@
+# engine-core/outage
+# GNSS outage state machine: GNSS_GOOD → DEAD_RECKONING → REACQUIRED

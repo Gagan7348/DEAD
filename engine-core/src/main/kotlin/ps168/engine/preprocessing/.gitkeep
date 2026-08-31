@@ -1,0 +1,2 @@
+# engine-core/preprocessing
+# IMU signal preprocessing: low-pass filtering, bias/scale calibration, gravity separation

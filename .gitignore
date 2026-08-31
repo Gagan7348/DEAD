@@ -1,0 +1,38 @@
+# IO-VNBD dataset (downloaded separately)
+data/io-vnbd/
+
+# ML model artifacts
+ml/models/*.tflite
+ml/models/*.onnx
+ml/models/*.pt
+ml/models/*.data
+ml/training/dataset/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Evaluation output
+evaluation/plots/*.png
+evaluation/plots/*.pdf
+
+# Android / Kotlin
+engine-core/build/
+android-app/build/
+android-app/.gradle/
+.gradle/
+*.apk
+gradle_dist/
+gradle.zip
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db

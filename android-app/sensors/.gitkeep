@@ -1,0 +1,2 @@
+# android-app/sensors
+# Android sensor plumbing — reads SensorEvent, produces RawSensorSample
